@@ -33,7 +33,7 @@ import numpy as np
 from ultralytics import YOLO
 
 SCRIPT_DIR = Path(__file__).parent
-DEFAULT_MODEL = SCRIPT_DIR / "best12_20.pt"
+DEFAULT_MODEL = SCRIPT_DIR / "Kaggletests" / "ecodetect_best.pt"
 
 # Sidebar layout
 PANEL_W = 300
@@ -67,7 +67,8 @@ def draw_detections(frame: np.ndarray, result) -> np.ndarray:
         color = _class_color(label)
         x1, y1, x2, y2 = map(int, box.xyxy[0])
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-        text = f"{label} {conf:.2f}"
+        track_id = f"#{int(box.id[0])}" if box.id is not None else ""
+        text = f"{label}{track_id} {conf:.2f}"
         (tw, th), _ = cv2.getTextSize(text, FONT, FONT_SM, FONT_THICK)
         cv2.rectangle(frame, (x1, y1 - th - 6), (x1 + tw + 4, y1), color, -1)
         cv2.putText(frame, text, (x1 + 2, y1 - 4),
@@ -135,7 +136,9 @@ def _open_picamera2(width: int, height: int):
 
 
 def _open_cv2(width: int, height: int):
-    cap = cv2.VideoCapture(0)
+    import platform
+    backend = cv2.CAP_DSHOW if platform.system() == "Windows" else cv2.CAP_ANY
+    cap = cv2.VideoCapture(0, backend)
     if not cap.isOpened():
         raise RuntimeError("No camera found.")
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
@@ -194,12 +197,14 @@ def main():
     parser = argparse.ArgumentParser(description="Pi 5 solid waste detector")
     parser.add_argument("--model", default=str(DEFAULT_MODEL),
                         help="Path to YOLO weights (default: best12_20.pt)")
-    parser.add_argument("--conf", type=float, default=0.25,
-                        help="Confidence threshold (default: 0.25)")
+    parser.add_argument("--conf", type=float, default=0.3,
+                        help="Confidence threshold (default: 0.3)")
     parser.add_argument("--every", type=int, default=5,
                         help="Run inference every N frames (default: 5)")
     parser.add_argument("--width", type=int, default=640)
     parser.add_argument("--height", type=int, default=480)
+    parser.add_argument("--tally-conf", type=float, default=0.75,
+                        help="Min confidence to count a detection in the tally (default: 0.75)")
     parser.add_argument("--camera", choices=["auto", "rpicam", "picamera2", "cv2"],
                         default="auto",
                         help="Camera backend (default: auto — tries rpicam → picamera2 → cv2)")
@@ -216,7 +221,8 @@ def main():
 
     cam_info = open_camera(args.width, args.height, args.camera)
 
-    tally: Counter = Counter()   # cumulative class hits across all inference frames
+    tally: Counter = Counter()   # one count per unique tracked object
+    seen_ids: set = set()        # track IDs already counted
     last_result = None
     frame_idx = 0
     fps = 0.0
@@ -235,12 +241,15 @@ def main():
             frame_idx += 1
 
             if frame_idx % args.every == 0:
-                results = model.predict(frame, conf=args.conf, verbose=False)
+                results = model.track(frame, conf=args.conf, persist=True, verbose=False)
                 last_result = results[0] if results else None
 
-                if last_result and last_result.boxes is not None:
+                if last_result and last_result.boxes is not None and last_result.boxes.id is not None:
                     for box in last_result.boxes:
-                        tally[last_result.names[int(box.cls[0])]] += 1
+                        track_id = int(box.id[0])
+                        if track_id not in seen_ids and float(box.conf[0]) >= args.tally_conf:
+                            seen_ids.add(track_id)
+                            tally[last_result.names[int(box.cls[0])]] += 1
 
                 now = time.time()
                 fps = args.every / max(now - t_last_infer, 1e-6)
