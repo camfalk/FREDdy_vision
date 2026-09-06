@@ -33,7 +33,7 @@ import numpy as np
 from ultralytics import YOLO
 
 SCRIPT_DIR = Path(__file__).parent
-DEFAULT_MODEL = SCRIPT_DIR / "Kaggletests" / "ecodetect_best.pt"
+DEFAULT_MODEL = SCRIPT_DIR / "Kaggletests" / "garbage_ncnn_model"
 
 # Sidebar layout
 PANEL_W = 300
@@ -67,8 +67,7 @@ def draw_detections(frame: np.ndarray, result) -> np.ndarray:
         color = _class_color(label)
         x1, y1, x2, y2 = map(int, box.xyxy[0])
         cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
-        track_id = f"#{int(box.id[0])}" if box.id is not None else ""
-        text = f"{label}{track_id} {conf:.2f}"
+        text = f"{label} {conf:.2f}"
         (tw, th), _ = cv2.getTextSize(text, FONT, FONT_SM, FONT_THICK)
         cv2.rectangle(frame, (x1, y1 - th - 6), (x1 + tw + 4, y1), color, -1)
         cv2.putText(frame, text, (x1 + 2, y1 - 4),
@@ -135,33 +134,33 @@ def _open_picamera2(width: int, height: int):
     return ("picamera2", cam)
 
 
-def _open_cv2(width: int, height: int):
+def _open_cv2(width: int, height: int, device: int = 0):
     import platform
     backend = cv2.CAP_DSHOW if platform.system() == "Windows" else cv2.CAP_ANY
-    cap = cv2.VideoCapture(0, backend)
+    cap = cv2.VideoCapture(device, backend)
     if not cap.isOpened():
-        raise RuntimeError("No camera found.")
+        raise RuntimeError(f"No camera found at device {device}.")
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
-    print("Camera: OpenCV VideoCapture(0)")
+    print(f"Camera: OpenCV VideoCapture({device})")
     return ("cv2", cap)
 
 
-def open_camera(width: int, height: int, mode: str = "auto"):
+def open_camera(width: int, height: int, mode: str = "auto", device: int = 0):
     """mode: 'rpicam' | 'picamera2' | 'cv2' | 'auto'  (auto tries in that order)"""
-    openers = {
-        "rpicam": _open_rpicam,
-        "picamera2": _open_picamera2,
-        "cv2": _open_cv2,
-    }
-    if mode != "auto":
-        return openers[mode](width, height)
-    for fn in openers.values():
+    if mode == "rpicam":
+        return _open_rpicam(width, height)
+    if mode == "picamera2":
+        return _open_picamera2(width, height)
+    if mode == "cv2":
+        return _open_cv2(width, height, device)
+    # auto
+    for fn in (_open_rpicam, _open_picamera2):
         try:
             return fn(width, height)
         except Exception:
             pass
-    raise RuntimeError("No camera backend succeeded.")
+    return _open_cv2(width, height, device)
 
 
 def read_frame(cam_info):
@@ -202,12 +201,14 @@ def main():
     parser.add_argument("--every", type=int, default=5,
                         help="Run inference every N frames (default: 5)")
     parser.add_argument("--width", type=int, default=640)
-    parser.add_argument("--height", type=int, default=480)
-    parser.add_argument("--tally-conf", type=float, default=0.75,
-                        help="Min confidence to count a detection in the tally (default: 0.75)")
+    parser.add_argument("--height", type=int, default=640)
+    parser.add_argument("--tally-conf", type=float, default=0.6,
+                        help="Min confidence to count a detection in the tally (default: 0.6)")
     parser.add_argument("--camera", choices=["auto", "rpicam", "picamera2", "cv2"],
                         default="auto",
                         help="Camera backend (default: auto — tries rpicam → picamera2 → cv2)")
+    parser.add_argument("--device", type=int, default=0,
+                        help="Camera device index for cv2 backend (default: 0, try 1 or 2 for external webcam)")
     args = parser.parse_args()
 
     model_path = Path(args.model)
@@ -219,10 +220,11 @@ def main():
     model = YOLO(str(model_path))
     print(f"Classes: {list(model.names.values())}")
 
-    cam_info = open_camera(args.width, args.height, args.camera)
+    cam_info = open_camera(args.width, args.height, args.camera, args.device)
 
-    tally: Counter = Counter()   # one count per unique tracked object
-    seen_ids: set = set()        # track IDs already counted
+    tally: Counter = Counter()       # cumulative detections
+    last_tally_time: dict = {}       # class -> timestamp last counted, for cooldown
+    COOLDOWN_S = 3.0                 # seconds before the same class can be counted again
     last_result = None
     frame_idx = 0
     fps = 0.0
@@ -241,15 +243,19 @@ def main():
             frame_idx += 1
 
             if frame_idx % args.every == 0:
-                results = model.track(frame, conf=args.conf, persist=True, verbose=False)
+                results = model.predict(frame, conf=args.conf, verbose=False)
                 last_result = results[0] if results else None
 
-                if last_result and last_result.boxes is not None and last_result.boxes.id is not None:
+                if last_result and last_result.boxes is not None:
+                    now = time.time()
                     for box in last_result.boxes:
-                        track_id = int(box.id[0])
-                        if track_id not in seen_ids and float(box.conf[0]) >= args.tally_conf:
-                            seen_ids.add(track_id)
-                            tally[last_result.names[int(box.cls[0])]] += 1
+                        label = last_result.names[int(box.cls[0])]
+                        conf = float(box.conf[0])
+                        if conf >= args.tally_conf:
+                            last_seen = last_tally_time.get(label, 0)
+                            if now - last_seen >= COOLDOWN_S:
+                                tally[label] += 1
+                                last_tally_time[label] = now
 
                 now = time.time()
                 fps = args.every / max(now - t_last_infer, 1e-6)
